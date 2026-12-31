@@ -14,11 +14,11 @@ PORT = 8417
 PROFILES = {
     "40111111-2222-4333-8444-555555555551": {
         "appkey": "10111111-2222-4333-8444-555555555551",
-        "uid": "70111111-2222-4333-8444-555555555551", "counteragent": 12781,
+        "uid": "70111111-2222-4333-8444-555555555551", "counteragent": 12781, "contact": 13181, "phone": 13481,
     },
     "40111111-2222-4333-8444-555555555552": {
         "appkey": "10111111-2222-4333-8444-555555555552",
-        "uid": "70111111-2222-4333-8444-555555555552", "counteragent": 12782,
+        "uid": "70111111-2222-4333-8444-555555555552", "counteragent": 12782, "contact": 13182, "phone": 13482,
     },
 }
 
@@ -85,8 +85,8 @@ def verify_cargo(cargo):
     require(Decimal(0) < weights[0] <= weights[1])
     require(type(cargo["quantity"]) is int and cargo["quantity"] > 0)
     require(min(cargo["length"], cargo["width"], cargo["height"], cargo["totalVolume"]) > 0)
-    if cargo["length"] > 3 or cargo["width"] > 2 or cargo["height"] > 2 or cargo["weight"] > 50:
-        require(optional_fields <= set(cargo))
+    oversized = cargo["length"] > 3 or cargo["width"] > 2 or cargo["height"] > 2 or cargo["weight"] > 50
+    require((optional_fields <= set(cargo)) is oversized)
     return weights[1]
 
 
@@ -101,12 +101,14 @@ def thresholds(db, profile, body):
 def calculator(db, profile, body):
     require(set(body) == {"delivery", "members", "cargo", "payment"})
     require(body["members"] == {"requester": {"role": "sender", "uid": profile["uid"]}})
-    require(body["payment"] == {"type": "noncash"})
+    require(body["payment"] == {"type": "noncash", "paymentCitySearch": {"search": "Москва"}})
     planned, variant = verify_route(body["delivery"])
     weight = verify_cargo(body["cargo"])
     fee = {Decimal("1.3"): Decimal("200.00"), Decimal("0.65"): Decimal("145.50"),
            Decimal("1.95"): Decimal("345.50")}.get(weight, Decimal("4567.89"))
     fee += Decimal(setting(db, "price-cents")) / 100
+    if body["cargo"]["quantity"] > 1:
+        fee += Decimal(setting(db, "group-price-cents")) / 100
     ready = planned + timedelta(days=2 + setting(db, "late-days"))
     answer = {
         "derival": {"price": "0", "contractPrice": False},
@@ -133,7 +135,9 @@ def request(db, profile, body):
     members = body["members"]
     require(set(members) == {"requester", "sender", "receiver"})
     require(members["requester"] == {"role": "sender", "uid": profile["uid"]})
-    require(members["sender"] == {"counteragentID": profile["counteragent"]})
+    require(members["sender"] == {"counteragentID": profile["counteragent"],
+                                  "contactIDs": [profile["contact"]], "phoneIDs": [profile["phone"]]})
+    require(set(members["receiver"]) == {"counteragent"})
     receiver = members["receiver"]["counteragent"]
     require(set(receiver) == {"form", "isAnonym", "phone", "name"})
     require(receiver["form"] == "0xAB91FEEA04F6D4AD48DF42161B6C2E7A" and receiver["isAnonym"] is True)
@@ -169,7 +173,7 @@ def journal(db, profile, body):
     if setting(db, "wrong-number"):
         row["orderNumber"] = "onesell-" + "0" * 64
     if order["state"] in {"inway", "finished"}:
-        row["documents"].append({"id": identity + 700_000, "type": "shipping",
+        row["documents"].append({"id": f"20-{identity + 700_000:011d}", "type": "shipping",
                                  "state": "in_way", "freightDirection": "straight"})
     rows = [row, row] if setting(db, "duplicated-journal") else [row]
     return 200, {"metadata": {"status": 200, "currentPage": 1, "nextPage": None,

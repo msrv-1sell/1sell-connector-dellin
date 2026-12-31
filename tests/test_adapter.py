@@ -2,6 +2,8 @@ import os
 from contextlib import contextmanager
 from copy import deepcopy
 from importlib.metadata import entry_points
+from http.client import HTTPConnection
+import json
 from pathlib import Path
 import socket
 import sqlite3
@@ -18,6 +20,7 @@ SERVER = Path(__file__).resolve().parents[1] / "tools" / "serve.py"
 CONTEXT = {"tenant_id": "store-one", "profile_id": "profile-a", "profile_version": 1,
            "country": "RU", "currency": "RUB",
            "settings": {"customer-uid": "70111111-2222-4333-8444-555555555551", "sender-counteragent": 12781,
+                        "sender-contact-id": 13181, "sender-phone-id": 13481,
                         "origin-terminal": "181", "origin-locality": "Москва", "arrival-terminal": "271",
                         "arrival-locality": "Тверь", "freight-uid": "0x10101010101010101010101010101010",
                         "volumetric-divisor": 5000},
@@ -25,14 +28,14 @@ CONTEXT = {"tenant_id": "store-one", "profile_id": "profile-a", "profile_version
                        "session-id": "40111111-2222-4333-8444-555555555551"}}
 ALT_CONTEXT = {**CONTEXT, "tenant_id": "store-two", "profile_id": "profile-b",
                "settings": {**CONTEXT["settings"], "customer-uid": "70111111-2222-4333-8444-555555555552",
-                            "sender-counteragent": 12782},
+                            "sender-counteragent": 12782, "sender-contact-id": 13182, "sender-phone-id": 13482},
                "secrets": {"app-key": "10111111-2222-4333-8444-555555555552",
                            "session-id": "40111111-2222-4333-8444-555555555552"}}
 
 
 def adapter():
     (entry,) = entry_points(group="onesell.checkout.shipping.v1", name="dellin")
-    assert entry.dist.version == "0.1.0"
+    assert entry.dist.version == "0.1.1"
     return entry.load()()
 
 
@@ -94,6 +97,18 @@ def counts(path):
 def orders(path):
     with sqlite3.connect(path) as database:
         return database.execute("SELECT request_id, merchant, number, cargo, state FROM orders ORDER BY request_id").fetchall()
+
+
+def fixture_post(path, value):
+    context = CONTEXT["secrets"]
+    connection = HTTPConnection("127.0.0.1", PORT, timeout=1)
+    try:
+        body = json.dumps({**value, "appkey": context["app-key"], "sessionID": context["session-id"]})
+        connection.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        return response.status
+    finally:
+        connection.close()
 
 
 class DellinAdapterTests(unittest.TestCase):
@@ -171,7 +186,7 @@ class DellinAdapterTests(unittest.TestCase):
             mutate(self.path, "UPDATE orders SET state='inway'")
             recovered = wrapper.lookup_shipment(CONTEXT, first)
             self.assertEqual(recovered["status"], "in_transit")
-            self.assertNotEqual(recovered["tracking_number"], recovered["external_id"])
+            self.assertEqual(recovered["tracking_number"], "20-00000700001")
             mutate(self.path, "UPDATE orders SET state='finished'")
             self.assertEqual(wrapper.lookup_shipment(CONTEXT, first)["status"], "delivered")
 
@@ -181,9 +196,33 @@ class DellinAdapterTests(unittest.TestCase):
             quote = wrapper.quote_shipping(CONTEXT, base)
             first = shipment(base, quote, "parcel-1")
             self.set_fault("wrong-request-id")
-            self.assertEqual(wrapper.create_shipment(CONTEXT, first)["status"], "unknown")
-            self.assertEqual(wrapper.lookup_shipment(CONTEXT, first)["status"], "pending")
+            anchor = wrapper.create_shipment(CONTEXT, first)
+            self.assertEqual(anchor, {"status": "unknown", "parcel_ids": ["parcel-1"],
+                                      "external_id": "dellin-request:2"})
+        with authority(self.path):
+            anchored = {**first, "external_id": anchor["external_id"]}
+            self.clear_fault()
+            self.assertEqual(adapter().lookup_shipment(CONTEXT, anchored), anchor)
+            self.assertEqual(adapter().create_shipment(CONTEXT, anchored), anchor)
             self.assertEqual(counts(self.path)["request"], 1)
+
+    def test_strict_provider_rejects_missing_payment_city_or_sender_contact_fields(self):
+        wrapper, base = adapter(), shipping()
+        with authority(self.path):
+            quote = wrapper.quote_shipping(CONTEXT, base)
+            first = shipment(base, quote, "parcel-1")
+            order = "onesell-" + "7" * 64
+            body = wrapper._shipment(CONTEXT, first, order, ["parcel-1"])
+            calculation = {"delivery": body["delivery"], "cargo": body["cargo"],
+                           "members": {"requester": body["members"]["requester"]}, "payment": {"type": "noncash"}}
+            self.assertEqual(fixture_post("/v2/calculator.json", calculation), 400)
+            for key in ("contactIDs", "phoneIDs"):
+                with self.subTest(key=key):
+                    invalid = deepcopy(body)
+                    del invalid["members"]["sender"][key]
+                    self.assertEqual(fixture_post("/v2/request.json", invalid), 400)
+            self.assertEqual(orders(self.path), [])
+            self.assertEqual(wrapper.create_shipment(CONTEXT, first)["status"], "pending")
 
     def test_price_route_and_time_change_block_draft_without_a_write(self):
         wrapper, base = adapter(), shipping()
@@ -224,6 +263,31 @@ class DellinAdapterTests(unittest.TestCase):
             self.assertEqual(wrapper.create_shipment(ALT_CONTEXT, shipment(oversize, quote, "parcel-1"))["status"], "pending")
             self.assertIn('"oversizedWeight": 50.001', orders(self.path)[1][3])
             self.assertIn('"oversizedVolume": 1.24', orders(self.path)[1][3])
+            volume_only = shipping()
+            volume_only["dispatch"]["parcels"] = [
+                {"parcel_id": "parcel-1", "gross_g": 10_000,
+                 "outer_mm": {"length": 2000, "width": 1500, "height": 1100}, "contents": []}
+            ]
+            quote = wrapper.quote_shipping(ALT_CONTEXT, volume_only)
+            self.assertEqual(wrapper.create_shipment(ALT_CONTEXT, shipment(volume_only, quote, "parcel-1"))["status"],
+                             "pending")
+            cargo = json.loads(orders(self.path)[2][3])
+            self.assertEqual(cargo["totalVolume"], 3.3)
+            self.assertNotIn("oversizedVolume", cargo)
+            self.assertNotIn("oversizedWeight", cargo)
+
+    def test_nonadditive_combined_quote_stops_group_and_leaves_split_price_available(self):
+        wrapper, base = adapter(), shipping("pickup-point")
+        with authority(self.path):
+            self.set_fault("group-price-cents", -2000)
+            quote = wrapper.quote_shipping(CONTEXT, base)
+            self.assertEqual(quote["money"]["minor_units"], 34550)
+            self.assertEqual(wrapper.create_shipment(CONTEXT, shipment(base, quote, "parcel-1", "parcel-2"))["status"],
+                             "failed")
+            self.assertNotIn("request", counts(self.path))
+            for key in ("parcel-1", "parcel-2"):
+                self.assertEqual(wrapper.create_shipment(CONTEXT, shipment(base, quote, key))["status"], "pending")
+            self.assertEqual(counts(self.path)["request"], 2)
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,8 @@ PATH = {
     "journal": "/v3/orders.json",
 }
 REFERENCE = re.compile(r"[A-Za-z0-9_.:/-]{1,100}")
+REQUEST_REF = re.compile(r"dellin-request:([1-9][0-9]{0,18})")
+WAYBILL_ID = re.compile(r"[1-9][0-9]*(?:-[0-9]+)*")
 PARCEL_ID = re.compile(r"[a-z][a-z0-9-]{0,62}")
 TERMINAL_ID = re.compile(r"[1-9][0-9]{0,11}")
 UID = re.compile(r"0x[0-9a-fA-F]{32}")
@@ -138,7 +140,6 @@ def _cargo(parcels, limits, freight):
         or Decimal(p.width) / 1000 > limits["oversizedWidth"]
         or Decimal(p.height) / 1000 > limits["oversizedHeight"]
         or Decimal(p.gross) / 1000 > limits["oversizedWeight"]
-        or Decimal(p.volume) / 10**9 > limits["oversizedVolume"]
     )]
     body = {
         "quantity": len(parcels),
@@ -207,8 +208,11 @@ def _estimate_days(data, method, planned, quoted):
     return (_number((first - quoted).days, low=0, high=365), _number((last - quoted).days, low=0, high=365))
 
 
-def _unknown(selection):
-    return {"status": "unknown", "parcel_ids": selection}
+def _unknown(selection, request_ref=None):
+    result = {"status": "unknown", "parcel_ids": selection}
+    if request_ref is not None:
+        result["external_id"] = request_ref
+    return result
 
 
 def _has_contract_price(value):
@@ -226,6 +230,8 @@ class DellinCheckout:
             ("session-id", "Тестовый ID авторизованной сессии", "secret"),
             ("customer-uid", "UID заказчика в журнале", "text"),
             ("sender-counteragent", "ID отправителя в адресной книге", "integer"),
+            ("sender-contact-id", "ID контактного лица отправителя", "integer"),
+            ("sender-phone-id", "ID телефона отправителя", "integer"),
             ("origin-terminal", "Терминал отправления", "text"),
             ("origin-locality", "Город отправления", "text"),
             ("arrival-terminal", "Терминал выдачи", "text"),
@@ -235,7 +241,7 @@ class DellinCheckout:
         ]
         return {
             "contract": "checkout-adapter/v1", "kind": "shipping", "mode": "test", "adapter_id": "dellin",
-            "adapter_version": "0.1.0", "title": "Деловые Линии", "countries": ["RU"], "currencies": ["RUB"],
+            "adapter_version": "0.1.1", "title": "Деловые Линии", "countries": ["RU"], "currencies": ["RUB"],
             "methods": [{"id": "pickup-point", "title": "Терминал Деловых Линий", "delivery_mode": "pickup_point"},
                         {"id": "door", "title": "До адреса", "delivery_mode": "door"}],
             "capabilities": ["shipping.quote", "shipping.create", "shipping.lookup", "shipping.parcels",
@@ -253,6 +259,8 @@ class DellinCheckout:
         settings = context["settings"]
         _uuid(settings["customer-uid"])
         _number(settings["sender-counteragent"], high=10**12)
+        _number(settings["sender-contact-id"], high=10**12)
+        _number(settings["sender-phone-id"], high=10**12)
         _matched(settings["origin-terminal"], TERMINAL_ID)
         _matched(settings["arrival-terminal"], TERMINAL_ID)
         _matched(settings["freight-uid"], UID)
@@ -298,7 +306,7 @@ class DellinCheckout:
         if len(rows) != 1:
             raise Unavailable("shipping_thresholds_unconfirmed")
         limits = {key: _decimal(rows[0][key]) for key in
-                  ("oversizedWidth", "oversizedLength", "oversizedHeight", "oversizedWeight", "oversizedVolume")}
+                  ("oversizedWidth", "oversizedLength", "oversizedHeight", "oversizedWeight")}
         if any(value <= 0 for value in limits.values()):
             raise Unavailable("shipping_thresholds_unconfirmed")
         return limits
@@ -330,7 +338,7 @@ class DellinCheckout:
         result = self._success(context, "calculator", {
             "delivery": route, "cargo": cargo,
             "members": {"requester": {"role": "sender", "uid": settings["customer-uid"]}},
-            "payment": {"type": "noncash"},
+            "payment": {"type": "noncash", "paymentCitySearch": {"search": settings["origin-locality"]}},
         })["data"]
         selected = {name: result[name] for name in ("derival", "intercity", "arrival")}
         if (result.get("information") or _has_contract_price(selected)
@@ -424,13 +432,15 @@ class DellinCheckout:
             "delivery": route,
             "cargo": cargo,
             "members": {"requester": {"role": "sender", "uid": settings["customer-uid"]},
-                        "sender": {"counteragentID": settings["sender-counteragent"]},
+                        "sender": {"counteragentID": settings["sender-counteragent"],
+                                   "contactIDs": [settings["sender-contact-id"]],
+                                   "phoneIDs": [settings["sender-phone-id"]]},
                         "receiver": {"counteragent": {"form": ANONYMOUS_RU_RECEIVER, "isAnonym": True,
                                                      "phone": phone[1:], "name": name}}},
             "payment": {"type": "noncash", "primaryPayer": "sender", "cashOnDelivery": [{"orderNumber": order}]},
         }
 
-    def _journal(self, context, request, order, selection, request_id=None):
+    def _journal(self, context, request, order, selection, request_ref=None):
         code, result = self._post(context, "journal", {"orderNumber": order})
         meta, rows = result.get("metadata", {}), result.get("orders")
         if code == 400 or meta.get("status") == 400:
@@ -450,9 +460,7 @@ class DellinCheckout:
         if (record.get("orderNumber") != order or record.get("customerUid") != context["settings"]["customer-uid"]
                 or record.get("orderedDeliveryToAddress") is not (request["method_id"] == "door")):
             raise Unavailable("shipping_journal_scope_mismatch")
-        identity = _matched(record.get("orderId"), REFERENCE)
-        if request.get("external_id") not in (None, identity):
-            raise Unavailable("shipping_journal_scope_mismatch")
+        order_id = _matched(record.get("orderId"), REFERENCE)
         state = record.get("state")
         status = STATES.get(state, "unknown") if isinstance(state, str) else "unknown"
         if status == "unknown":
@@ -460,29 +468,37 @@ class DellinCheckout:
         docs = record.get("documents") or []
         if not isinstance(docs, list) or not all(isinstance(row, dict) for row in docs):
             raise Unavailable("shipping_journal_document_unconfirmed")
-        if request_id is not None and not any(
-            row.get("type") == "request" and row.get("id") == request_id for row in docs
-        ):
+        requests = [doc.get("id") for doc in docs if doc.get("type") == "request"]
+        if len(requests) != 1:
+            raise Unavailable("shipping_journal_document_unconfirmed")
+        identity = f"dellin-request:{_number(requests[0], high=10**18)}"
+        if request_ref is not None and request_ref != identity:
             raise Unavailable("shipping_journal_document_unconfirmed")
         report = {"status": status, "external_id": identity, "parcel_ids": selection}
-        waybills = [row["id"] for row in docs if row.get("type") == "shipping"
-                    and row.get("freightDirection") in (None, "straight") and type(row.get("id")) is int
-                    and row["id"] > 0]
+        waybills = [doc.get("id") for doc in docs if doc.get("type") == "shipping"
+                    and doc.get("freightDirection") in (None, "straight")]
         if status in {"created", "in_transit", "delivered"} and len(waybills) == 1:
-            report["tracking_number"] = str(waybills[0])
+            value = waybills[0]
+            number = str(value) if type(value) is int else value
+            if isinstance(number, str) and len(number) <= 64 and WAYBILL_ID.fullmatch(number) and number != order_id:
+                report["tracking_number"] = number
         return report
 
     def lookup_shipment(self, context, request):
         order, selection = _intent(context, request)
-        try:
-            return self._journal(context, request, order, selection) or _unknown(selection)
-        except (ValueError, KeyError, TypeError, AttributeError):
+        request_ref = request.get("external_id")
+        if request_ref is not None and (not isinstance(request_ref, str) or not REQUEST_REF.fullmatch(request_ref)):
             return _unknown(selection)
+        try:
+            return self._journal(context, request, order, selection, request_ref) or _unknown(selection, request_ref)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return _unknown(selection, request_ref)
 
     def create_shipment(self, context, request):
         if request.get("external_id") is not None:
             return self.lookup_shipment(context, request)
         order, selection = _intent(context, request)
+        request_ref = None
         try:
             previous = self._journal(context, request, order, selection)
             if previous is not None:
@@ -494,9 +510,10 @@ class DellinCheckout:
             if confirmation.get("state") != "success":
                 return _unknown(selection)
             identity = _number(confirmation.get("requestID"), high=10**18)
-            return self._journal(context, request, order, selection, identity) or _unknown(selection)
+            request_ref = f"dellin-request:{identity}"
+            return self._journal(context, request, order, selection, request_ref) or _unknown(selection, request_ref)
         except (ValueError, KeyError, TypeError, AttributeError):
-            return _unknown(selection)
+            return _unknown(selection, request_ref)
 
 
 def factory():

@@ -17,8 +17,8 @@ git -C "$repo" archive HEAD | tar -xf - -C "$source_dir"
 find "$source_dir/pyproject.toml" "$source_dir/src" -type f -exec chmod 600 {} +
 export SOURCE_DATE_EPOCH=1798675200 PYTHONHASHSEED=0 PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 "$python" -m pip wheel --no-build-isolation --no-index --no-deps -w "$wheel_dir" "$source_dir"
-wheel="$wheel_dir/onesell_checkout_dellin-0.1.0-py3-none-any.whl"
-expected=23c976d7ede8b092a4991d1e473781f38c80c30b98a743d229783397aa9cf4f3
+wheel="$wheel_dir/onesell_checkout_dellin-0.1.1-py3-none-any.whl"
+expected=1f1b24016ba8d1d62640f9b8d524c2d771f09ac57226606caeefb03666046671
 printf '%s  %s\n' "$expected" "$wheel" | sha256sum --strict -c -
 "$python" -m pip install --no-index --no-deps --no-compile --target "$target" "$wheel"
 if unshare -Urn true 2>/dev/null; then
