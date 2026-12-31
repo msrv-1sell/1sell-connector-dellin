@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onesell-checkout-dellin"
+version = "0.1.0"
+description = "Isolated Delovye Linii LTL draft adapter for 1sell checkout-adapter/v1"
+requires-python = ">=3.11"
+
+[project.entry-points."onesell.checkout.shipping.v1"]
+dellin = "onesell_checkout_dellin:factory"
+
+[tool.setuptools.packages.find]
+where = ["src"]
